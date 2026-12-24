@@ -23,6 +23,21 @@ const InventorySchema = new mongoose.Schema({
             type: String,
             required: true
         },
+        // Needed so a proforma invoice can carry a real HSN code and unit,
+        // and so an enquiry line can be matched against the catalogue.
+        HSNCode: {
+            type: String,
+            trim: true
+        },
+        UOM: {
+            type: String,
+            trim: true,
+            default: 'Nos'
+        },
+        Category: {
+            type: String,
+            trim: true
+        },
         Inward: {
             type: Number,
             required: true
@@ -32,7 +47,7 @@ const InventorySchema = new mongoose.Schema({
             required: true
         },
         Current: {
-            type: String,
+            type: Number,
             required: true
         }
     }, { timestamps: true });

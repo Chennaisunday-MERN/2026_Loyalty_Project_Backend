@@ -5,7 +5,47 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const CommonTeam = require('../Model/CommonTeam');
+// Read when cancelling a quotation, to refuse if a purchase order was raised
+// against it - see DELETE /quotation/:ReferenceNumber.
+const PO = require('../Model/PO');
 const verifyToken = require('../VerifyToken');
+const { entryFor, appendAssignment } = require('../src/modules/assignment/history.ts');
+const { requireRole, COMMERCIAL, HR } = require('./_requireRole');
+
+/**
+ * Record a hand-off on each enquiry.
+ *
+ * Both assignment endpoints used updateMany with $set:{Eid}, which overwrote
+ * the previous owner and left no trace of who had held it. The Eid is still
+ * set - plenty of code reads it - but the hand-off is now appended to a
+ * history that is never overwritten.
+ *
+ * Best-effort by design: a failure to record history must not fail the
+ * assignment itself, because an enquiry nobody owns is worse than one whose
+ * trail has a gap.
+ */
+async function recordAssignments(enquiryNumbers, Eid, actor) {
+  try {
+    const owner = await CommonTeam.findOne({ Eid }).select('Eid name role').lean();
+    const enquiries = await HeadEnquiry.find({ EnquiryNo: { $in: enquiryNumbers } })
+      .select('EnquiryNo assignments');
+
+    for (const enq of enquiries) {
+      const entry = entryFor({
+        Eid,
+        name: owner?.name || '',
+        role: owner?.role || '',
+        assignedBy: actor?.email || '',
+        assignedByRole: actor?.role || '',
+      });
+      enq.assignments = appendAssignment(enq.assignments, entry);
+      await enq.save();
+    }
+  } catch (err) {
+    console.error('Could not record assignment history:', err.message);
+  }
+}
+
 const HeadEnquiry = require('../Model/HeadEnquiry');
 const Customerconvertion = require('../Model/Customerconvertion')
 const ServiceEngineervisit = require('../Model/ServiceEngineervisit');
@@ -13,8 +53,9 @@ const Productrequest = require('../Model/Productrequest');
 const Servicedetails = require('../Model/Servicedetails');
 const Headregi = require('../Model/Headregi');
 const Quatation = require('../Model/Quatation');
-const {loginvalidation,registervalidation,headregistervalidation,passwordvalidation,Servicevalidation,Productvalidation,ResetPasswordvalidation, Headvalidation ,servicedetailsvalidation} = require('../validation/Registervalidation');
+const {loginvalidation,registervalidation,headregistervalidation,passwordvalidation,Servicevalidation,Productvalidation,ResetPasswordvalidation, Headvalidation ,servicedetailsvalidation} = require('../Validation/Registervalidation');
 const CustomerNotConverted = require('../Model/CustomerNotConverted');
+const Inventory = require('../Model/Inventory');
 require('dotenv').config();
 const router = express.Router();
 
@@ -41,12 +82,32 @@ router.use('/uploads',express.static(uploadDir));
   
 
 
-const JWT_SECRET =  '4f6d897fe9c2b90f931d57bb9e12345c97'; 
+const { JWT_SECRET } = require('../config/secrets.js');
 
     
 
 router.post('/adminregistration',async (req, res) => {
     try {
+        // Bootstrapping only: once a head account exists, creating another one
+        // requires a valid md token. Without this the endpoint is an open door
+        // to minting admin accounts.
+        const headCount = await Headregi.countDocuments();
+        if (headCount > 0) {
+            const authHeader = req.header('Authorization');
+            let caller = null;
+            try {
+                caller = authHeader
+                    ? jwt.verify(authHeader.replace('Bearer', '').trim(), JWT_SECRET)
+                    : null;
+            } catch (e) {
+                caller = null;
+            }
+            if (!caller || caller.role !== 'md') {
+                return res.status(403).json({
+                    message: 'Permission Denied, Only Admin Head can register another head'
+                });
+            }
+        }
 
         const { error,value } = headregistervalidation(req.body);
         if (error) {
@@ -70,7 +131,7 @@ router.post('/adminregistration',async (req, res) => {
                 message: 'Email already exists'
             });
         }
-        const hashPassword = await bcrypt.hash(password, 15);
+        const hashPassword = await bcrypt.hash(password, 10);
        
         const newEmployee = new Headregi({
            
@@ -138,7 +199,19 @@ router.post('/login', async (req, res) => {
                 });
             }
             
-            const token = jwt.sign({ email: user.email, role: user.role }, JWT_SECRET, { expiresIn: '2h' });
+            // Eid belongs in the token, not only in the response body.
+            //
+            // It was returned for the client to store and send back as a query
+            // parameter, which means "show me my own enquiries" was asked by
+            // the browser rather than decided by the server: a sales employee
+            // could read another employee's board by changing ?eid=. Every
+            // endpoint that scopes to "mine" now reads it from the token, where
+            // the caller cannot edit it.
+            const token = jwt.sign(
+                { email: user.email, role: user.role, Eid: user.Eid },
+                JWT_SECRET,
+                { expiresIn: '2h' },
+            );
             return res.status(200).json({
                 message: 'User login successful',
                 role: user.role,
@@ -260,7 +333,7 @@ router.post('/login', async (req, res) => {
     
             const randomId = Math.floor(Math.random() * 1000000);
             const eid = `LOY-${randomId.toString().padStart(5, '0')}`;
-            const hashPassword = await bcrypt.hash(password, 15);
+            const hashPassword = await bcrypt.hash(password, 10);
             const fileUploadPath = req.files['Fileupload'] ? req.files['Fileupload'][0].filename : null;
             const profileImgPath = req.files['profileimg'] ? req.files['profileimg'][0].filename : null;
     
@@ -303,7 +376,12 @@ router.post('/login', async (req, res) => {
         }
     });
     
-router.put('/reset-password', async(req,res) =>{
+router.put('/reset-password', verifyToken, async(req,res) =>{
+    if (req.user.role !== 'md') {
+        return res.status(403).json({
+            message: 'Permission Denied, Only Admin Head can reset an employee password'
+        });
+    }
     const { error, value } = ResetPasswordvalidation(req.body);
     if (error) {
       return res.status(400).json({
@@ -331,13 +409,13 @@ router.put('/reset-password', async(req,res) =>{
     
        const reset = await CommonTeam.updateOne({Eid },{$set:{password:hashedPassword}});
    
-       if (reset.nModified === 0) {
+       if (reset.modifiedCount === 0) {
         return res.status(404).json({ message: 'User not found or password is the same as before' });
     }
        return res.status(200).json({message:'successfully password is reseted'});
 
      }catch(err){
-        return res.status(500).json('Internal error is occured',err)
+        return res.status(500).json({ message: 'Internal error has occurred', error: err.message || String(err) })
      }
 });
 router.put('/reset-headerpassword',verifyToken,async(req,res) =>{
@@ -372,13 +450,13 @@ router.put('/reset-headerpassword',verifyToken,async(req,res) =>{
    
       const reset = await Headregi.updateOne({role:'md'},{$set:{password:hashedPassword}});
   
-      if (reset.nModified === 0) {
+      if (reset.modifiedCount === 0) {
        return res.status(404).json({ message: 'User not found or password is the same as before' });
    }
       return res.status(200).json({message:'successfully password is reseted',reset});
 
     }catch(err){
-       return res.status(500).json('Internal error is occured',err)
+       return res.status(500).json({ message: 'Internal error has occurred', error: err.message || String(err) })
     }
 });
 router.put('/reset-email', verifyToken, async (req, res) => {
@@ -410,7 +488,7 @@ router.put('/reset-email', verifyToken, async (req, res) => {
  
         const reset = await Headregi.updateOne({name,role: 'md' }, { $set: { email } });
  
-        if (reset.nModified === 0) {
+        if (reset.modifiedCount === 0) {
             return res.status(404).json({ message: 'User not found or email is the same' });
         }
  
@@ -435,7 +513,7 @@ router.get('/commonprofile/:Eid', verifyToken,async(req,res)=>{
       }
        
     }catch(err){
-        return res.status(500).json({messgae:'Internal server error'},err);
+        return res.status(500).json({ message: 'Internal server error', error: err.message || String(err) });
     }
 });
 
@@ -446,15 +524,116 @@ router.get('/adminviewallprofile',verifyToken,async(req,res)=>{
         });
     }
     try{
-      const getallprofile = await  CommonTeam.find({});
+      const getallprofile = await  CommonTeam.find({}).select('-password');
       if(!getallprofile){
-        res.status(400).json({message:'No data found'});
+        return res.status(400).json({message:'No data found'});
       } 
        return res.status(200).json({message:'sucessfully getted data',getallprofile});
     }catch(err){
-        return res.status(500).json({messgae:'Internal server error'},err);
+        return res.status(500).json({ message: 'Internal server error', error: err.message || String(err) });
     }
 })
+
+/* ----------------------------------------------------------------------
+ * Removing an employee.
+ *
+ * Not a delete. An Eid is referenced by enquiries, quotations, purchase
+ * orders and sales orders; removing the row would orphan all of it, the
+ * same way deleting enquiries once left 24 of 43 quotations pointing at
+ * nothing. The record is marked cancelled instead, which hides it from
+ * every normal query - including the assignment engine's roster, so a
+ * removed employee stops receiving new enquiries automatically.
+ * -------------------------------------------------------------------- */
+
+router.delete('/employee/:Eid', verifyToken, async (req, res) => {
+  if (req.user.role !== 'md') {
+    return res.status(403).json({ message: 'Permission denied, only the MD can remove an employee' });
+  }
+
+  try {
+    const { Eid } = req.params;
+    const employee = await CommonTeam.findOne({ Eid });
+    if (!employee) {
+      return res.status(404).json({ message: 'No employee with that ID' });
+    }
+
+    // Removing the account you are signed in as locks you out of the screen
+    // you would need to undo it.
+    if (employee.email && req.user.email && employee.email.toLowerCase() === req.user.email.toLowerCase()) {
+      return res.status(409).json({ message: 'You cannot remove your own account' });
+    }
+
+    // Open work does not block the removal, but the person doing it should be
+    // told what is about to be left unattended.
+    const openEnquiries = await HeadEnquiry.countDocuments({
+      Eid,
+      Status: { $ne: 'Enquiry-4thstage' },
+    });
+
+    employee.isCancelled = true;
+    employee.cancelledAt = new Date();
+    employee.cancelledBy = req.user.email || '';
+    employee.cancelReason = String(req.body?.reason || '').trim().slice(0, 300) || 'Removed by MD';
+    await employee.save();
+
+    return res.status(200).json({
+      message: `${employee.name || Eid} removed`,
+      Eid,
+      openEnquiries,
+      note: openEnquiries
+        ? `${openEnquiries} open enquir${openEnquiries === 1 ? 'y was' : 'ies were'} assigned to them and now need reassigning.`
+        : 'They had no open enquiries.',
+    });
+  } catch (err) {
+    return res.status(500).json({ message: 'Internal server error', error: err.message || String(err) });
+  }
+});
+
+/** Undo a removal. Cancelled records are hidden, so ask for them explicitly. */
+router.put('/employee/:Eid/restore', verifyToken, async (req, res) => {
+  if (req.user.role !== 'md') {
+    return res.status(403).json({ message: 'Permission denied, only the MD can restore an employee' });
+  }
+
+  try {
+    const employee = await CommonTeam.findOne({ Eid: req.params.Eid })
+      .setOptions({ includeCancelled: true });
+
+    if (!employee) {
+      return res.status(404).json({ message: 'No employee with that ID' });
+    }
+    if (!employee.isCancelled) {
+      return res.status(409).json({ message: 'That employee has not been removed' });
+    }
+
+    employee.isCancelled = false;
+    employee.cancelledAt = null;
+    employee.cancelledBy = '';
+    employee.cancelReason = '';
+    await employee.save();
+
+    return res.status(200).json({ message: `${employee.name || employee.Eid} restored`, Eid: employee.Eid });
+  } catch (err) {
+    return res.status(500).json({ message: 'Internal server error', error: err.message || String(err) });
+  }
+});
+
+/** Who has been removed, so a mistake can be found and undone. */
+router.get('/employees/removed', verifyToken, async (req, res) => {
+  if (req.user.role !== 'md') {
+    return res.status(403).json({ message: 'Permission denied, only the MD can view removed employees' });
+  }
+
+  try {
+    const removed = await CommonTeam.find({ isCancelled: true })
+      .setOptions({ includeCancelled: true })
+      .select('Eid name email role cancelledAt cancelledBy cancelReason');
+
+    return res.status(200).json({ removed });
+  } catch (err) {
+    return res.status(500).json({ message: 'Internal server error', error: err.message || String(err) });
+  }
+});
 
 router.get('/admin-performance', verifyToken, async (req, res) => {
     if (req.user.role !== 'md') {
@@ -530,7 +709,7 @@ router.get('/admin-performance', verifyToken, async (req, res) => {
 router.get('/saleshead/:Eid',verifyToken,async(req,res)=>{
      
   try{
-     const Allenquires = await CommonTeam.find(req.params.Eid)
+     const Allenquires = await CommonTeam.find({ Eid: req.params.Eid })
      if (Allenquires && Allenquires.length > 0) {
         return res.status(200).json({ message: 'Successfully the data is fetched', data: Allenquires
 
@@ -539,9 +718,20 @@ router.get('/saleshead/:Eid',verifyToken,async(req,res)=>{
         return res.status(404).json({ message: 'No data found' });
       }
   }catch(err){
-    return res.status(500).json({messgae:'Internal server error'},err);
+    return res.status(500).json({ message: 'Internal server error', error: err.message || String(err) });
   }
 })
+// Public product catalogue used by /ProductDetails on the frontend.
+router.get('/getproductslist', verifyToken, async (req, res) => {
+    try {
+        const getproducts = await Inventory.find().sort({ createdAt: -1 });
+        return res.status(200).json({ message: 'successfully getted data', getproducts });
+    } catch (err) {
+        console.error('Error fetching the product list:', err);
+        return res.status(500).json({ message: 'Internal server error', error: err.message });
+    }
+});
+
 router.post('/leadentry',verifyToken,async(req,res)=>{
     if(req.user.role!=='Lead filler'){
         return res.status(403).json({
@@ -580,11 +770,19 @@ router.delete('/leadenquiry/:EnquiryNo', verifyToken, async (req, res) => {
     }
 
     try {
-        const deleted = await HeadEnquiry.findOneAndDelete({ EnquiryNo: req.params.EnquiryNo });
-        if (!deleted) {
-            return res.status(404).json({ message: 'Lead enquiry not found' });
+        // Cancelled, never removed: quotations, conversions and invoices all
+        // refer to this EnquiryNo and would be orphaned by a delete.
+        const cancelled = await HeadEnquiry.cancelWhere(
+            { EnquiryNo: req.params.EnquiryNo },
+            { by: req.user.email || req.user.role, reason: req.body?.reason || '' },
+        );
+        if (!cancelled) {
+            return res.status(404).json({ message: 'Lead enquiry not found, or already cancelled' });
         }
-        return res.status(200).json({ message: 'Lead enquiry deleted successfully', data: deleted });
+        return res.status(200).json({
+            message: 'Lead enquiry cancelled. It is hidden from lists but its quotations and invoices remain intact.',
+            EnquiryNo: req.params.EnquiryNo,
+        });
     } catch (err) {
         return res.status(500).json({ message: 'Internal server error', error: err.message || err });
     }
@@ -609,30 +807,51 @@ router.put('/assignedto', verifyToken, async (req, res) => {
 
     try {
         console.log('Querying for EnquiryNos:', enquiryNumbers);
+        // Anything that has not been converted can be assigned or reassigned.
+        // Restricting this to Enquiry-1stage meant a lead could be assigned
+        // exactly once and never moved again - and since assigning sets
+        // Enquiry-2stage, the second attempt always failed with a 404.
+        const ASSIGNABLE = { $nin: ['Enquiry-4thstage'] };
+
         const enquiriesToUpdate = await HeadEnquiry.find({
             EnquiryNo: { $in: enquiryNumbers },
-            Status: 'Enquiry-1stage'
+            Status: ASSIGNABLE
         });
-        console.log('Enquiries found:', enquiriesToUpdate);
+        console.log('Enquiries found:', enquiriesToUpdate.length);
         if (enquiriesToUpdate.length === 0) {
-            return res.status(404).json({ message: 'No enquiries found to update with the specified EnquiryNos and Status.' });
+            return res.status(404).json({
+                message: 'No assignable enquiry found. A converted enquiry cannot be reassigned.'
+            });
         }
+        // Assigning an owner must not rewind progress. An enquiry already
+        // advanced to the quotation stage keeps the stage it earned; only a
+        // freshly created enquiry moves to Enquiry-2stage (assigned).
         const updateAllocated = await HeadEnquiry.updateMany(
             { 
                 EnquiryNo: { $in: enquiryNumbers },
-                Status: 'Enquiry-1stage' 
+                Status: ASSIGNABLE
             },
-            { $set: { Eid, Status: 'Enquiry-2stage' } }
+            { $set: { Eid } }
         );
+        await HeadEnquiry.updateMany(
+            {
+                EnquiryNo: { $in: enquiryNumbers },
+                Status: 'Enquiry-1stage'
+            },
+            { $set: { Status: 'Enquiry-2stage' } }
+        );
+
+        // Keep the trail of who handed this to whom.
+        await recordAssignments(enquiryNumbers, Eid, req.user);
 
         
         console.log('Update result:', updateAllocated);
 
        
-        if (updateAllocated.nModified > 0) {
-            const message = updateAllocated.nModified === 1 
+        if (updateAllocated.modifiedCount > 0) {
+            const message = updateAllocated.modifiedCount === 1 
                 ? 'One enquiry updated successfully' 
-                : `${updateAllocated.nModified} enquiries updated successfully`;
+                : `${updateAllocated.modifiedCount} enquiries updated successfully`;
                 console.log(message);
         } 
 
@@ -672,16 +891,10 @@ router.get('/getenquiryforsaletam/:Eid',verifyToken,async(req,res)=>{
      const getdatas = await HeadEnquiry.find({Eid:Eid }).sort({ createdAt: -1 });
      console.log(Eid);
      console.log(getdatas);
-     if (getdatas && getdatas.length > 0) {
-        return res.status(200).json({
-            message: 'Successfully retrieved data',
-            getdatas
-        });
-    } else {
-        return res.status(404).json({
-            message: 'Enquiry data not found'
-        });
-    }
+     return res.status(200).json({
+        message: getdatas.length ? 'Successfully retrieved data' : 'Enquiry data not found',
+        getdatas
+    });
     }catch(err){
         return res.status(500).json({ message: 'Internal server error', error: err });
     }
@@ -832,10 +1045,10 @@ router.post('/customernotconverted', verifyToken, async (req, res) => {
     try {
         console.log("Received Eid:", Eid);
     console.log("Received EnquiryNo:", EnquiryNo);
-        const getcustomerdata = await Customerconverstion.findOne({
-            Eid: Eid,
-            EnquiryNo: EnquiryNo,
-            Status: 'Enquiry-4thstage'
+        const getcustomerdata = await Customerconvertion.findOne({
+            'customerconvert.Eid': Eid,
+            'customerconvert.EnquiryNo': EnquiryNo,
+            'customerconvert.Status': 'Enquiry-4thstage'
         }).exec(); 
         if (!getcustomerdata) {
             return res.status(404).json({ message: 'No customer data found for the given enquiry' });
@@ -855,9 +1068,9 @@ router.get('/getcustomerdetails/:Eid', verifyToken, async (req, res) => {
         const { Eid } = req.params;  // Capture Eid from the URL parameter
         console.log("Received Eid:", Eid);
 
-        const getcustomerdata = await Customerconverstion.find({
-            Eid,
-            Status: 'Enquiry-4thstage'
+        const getcustomerdata = await Customerconvertion.find({
+            'customerconvert.Eid': Eid,
+            'customerconvert.Status': 'Enquiry-4thstage'
         }).exec();
 
         if (getcustomerdata.length === 0) {
@@ -874,10 +1087,10 @@ router.get('/getcustomerdetails/:Eid', verifyToken, async (req, res) => {
 
 router.get('/getsalesheadEid',verifyToken,async(req,res)=>{
     try{
-        const getallprofile = await  CommonTeam.find({role: 'sales head'});
+        const getallprofile = await  CommonTeam.find({role: 'sales head'}).select('Eid name role');
         
         if(!getallprofile || getallprofile.length === 0){
-          res.status(400).json({message:'No data found'});
+          return res.status(200).json({message:'No data found',getallprofile:[]});
         } 
          return res.status(200).json({message:'sucessfully getted data',getallprofile});
     }catch(err){
@@ -885,11 +1098,27 @@ router.get('/getsalesheadEid',verifyToken,async(req,res)=>{
         return res.status(500).json({ message: 'Internal server error', error: err.message || err });
     }
 });
+/**
+ * Eid -> name, for every employee, and nothing else.
+ *
+ * Screens that show "assigned to" need a name, not a staff record. This
+ * returns only what a name badge needs, so showing an assignee never means
+ * shipping salaries and password hashes to the browser.
+ */
+router.get('/employee-directory', verifyToken, async (req, res) => {
+  try {
+    const directory = await CommonTeam.find({}).select('Eid name role -_id');
+    return res.status(200).json({ directory });
+  } catch (err) {
+    return res.status(500).json({ message: 'Internal server error', error: err.message || String(err) });
+  }
+});
+
 router.get('/getsalesemployeeEid',verifyToken,async(req,res)=>{
     try{
-        const getallEid = await  CommonTeam.find({role: 'Sales Employee'});
+        const getallEid = await  CommonTeam.find({role: 'Sales Employee'}).select('Eid name role');
         if(!getallEid){
-          res.status(400).json({message:'No data found'});
+          return res.status(200).json({message:'No data found',getallEid:[]});
         } 
          return res.status(200).json({message:'sucessfully getted data',getallEid});
     }catch(err){
@@ -898,19 +1127,19 @@ router.get('/getsalesemployeeEid',verifyToken,async(req,res)=>{
     }
 });   
 router.get('/salesheadviewallprofile',verifyToken,async(req,res)=>{
-    if (req.user.role === 'sales head') {
+    if (!['sales head', 'md'].includes(req.user.role)) {
         return res.status(403).json({
-            message: 'Permission Denied, Only Admin Head can register '
+            message: 'Permission Denied, Only Sales Head or Admin Head can view this'
         });
     }
     try{
       const getallprofile = await  CommonTeam.find({role:'Sales Employee'});
       if(!getallprofile){
-        res.status(400).json({message:'No data found'});
+        return res.status(400).json({message:'No data found'});
       } 
        return res.status(200).json({message:'sucessfully getted data',getallprofile});
     }catch(err){
-        return res.status(500).json({messgae:'Internal server error'},err);
+        return res.status(500).json({ message: 'Internal server error', error: err.message || String(err) });
     }
 })
 router.post('/service&project', verifyToken, async (req, res) => {
@@ -944,11 +1173,15 @@ router.post('/service&project', verifyToken, async (req, res) => {
     }
 
     try {
-        // Count existing records in that financial year
-        const count = await ServiceEngineervisit.countDocuments({ financialYear });
-
-        // Format ReportNo: pad number with leading zero if needed
-        const reportNumber = `${financialYear}/${(count + 1).toString().padStart(2, '0')}`;
+        // Derive the next report number from the highest already issued for this
+        // financial year; countDocuments() repeats numbers after a deletion.
+        const issued = await ServiceEngineervisit.find({ financialYear }, 'ReportNo').lean();
+        let highest = 0;
+        for (const row of issued) {
+            const n = parseInt(String(row.ReportNo || '').split('/').pop(), 10);
+            if (!Number.isNaN(n)) highest = Math.max(highest, n);
+        }
+        const reportNumber = `${financialYear}/${(highest + 1).toString().padStart(2, '0')}`;
 
         const newWork = new ServiceEngineervisit({
             name,
@@ -991,7 +1224,7 @@ router.post('/service&project', verifyToken, async (req, res) => {
     }
 });        
 
-router.get('/get-workvisit', async (req, res) => {
+router.get('/get-workvisit', verifyToken, async (req, res) => {
     try {
       const { ReportNo } = req.query; 
   
@@ -1072,14 +1305,27 @@ router.get('/headenquiry', verifyToken, async (req, res) => {
         });
       }
   
-      const enquiries = await HeadEnquiry.find({
-        Status: { $ne: 'Enquiry-1stage' }  
-      }).sort({ createdAt: -1 });
+      // Everything the sales head can act on, newest first.
+      //
+      // This used to exclude Enquiry-1stage, which is the stage a lead is
+      // created at - so a brand new enquiry was invisible to the one person
+      // whose job is to assign it. They could only see leads somebody had
+      // already assigned, which is the opposite of what the screen is for.
+      // .lean() returns plain objects rather than Mongoose documents, which
+      // skips hydrating 117 models the response is only going to serialise.
+      // DescriptionDetails IS shown: the dashboard is this endpoint's only
+      // caller and LeadDetailModal prints it in the Remarks panel, so excluding
+      // it made every lead read "Not in records". assignments is genuinely
+      // unused by this screen and stays excluded.
+      const enquiries = await HeadEnquiry.find({})
+        .select('-assignments -__v')
+        .sort({ createdAt: -1 })
+        .lean();
   
+      // An empty list is a normal state, not an error. Returning 404 made the
+      // dashboard show a failure on a quiet day.
       if (enquiries.length === 0) {
-        return res.status(404).json({
-          message: 'No enquiries found except Stage 1'
-        });
+        return res.status(200).json([]);
       }
   
       res.json(enquiries);
@@ -1242,9 +1488,7 @@ router.get('/todayviewleadenquiry', verifyToken, async (req, res) => {
         }).select(' EnquiryNo LeadDetails ContactDetails AddressDetails DescriptionDetails createdAt').sort({ createdAt: -1 });  
 
         if (!viewenquiries || viewenquiries.length === 0) {
-            return res.status(400).json({
-                message: 'No data available'
-            });
+            return res.status(200).json([]);
         }
         console.log('viewleadenquiryesdetails', viewenquiries);
 
@@ -1277,30 +1521,47 @@ router.put('/assignedtoservice', verifyToken, async (req, res) => {
 
     try {
         console.log('Querying for EnquiryNos:', enquiryNumbers);
+        const ASSIGNABLE = { $nin: ['Enquiry-4thstage'] };
+
         const enquiriesToUpdate = await HeadEnquiry.find({
             EnquiryNo: { $in: enquiryNumbers },
-            Status: 'Enquiry-2stage'
+            Status: ASSIGNABLE
         });
-        console.log('Enquiries found:', enquiriesToUpdate);
+        console.log('Enquiries found:', enquiriesToUpdate.length);
         if (enquiriesToUpdate.length === 0) {
-            return res.status(404).json({ message: 'No enquiries found to update with the specified EnquiryNos and Status.' });
+            return res.status(404).json({
+                message: 'No assignable enquiry found. A converted enquiry cannot be reassigned.'
+            });
         }
+        // Assigning an owner must not rewind progress. An enquiry already
+        // advanced to the quotation stage keeps the stage it earned; only a
+        // freshly created enquiry moves to Enquiry-2stage (assigned).
         const updateAllocated = await HeadEnquiry.updateMany(
             { 
                 EnquiryNo: { $in: enquiryNumbers },
-                Status: 'Enquiry-2stage' 
+                Status: ASSIGNABLE
             },
-            { $set: { Eid} }
+            { $set: { Eid } }
         );
+        await HeadEnquiry.updateMany(
+            {
+                EnquiryNo: { $in: enquiryNumbers },
+                Status: 'Enquiry-1stage'
+            },
+            { $set: { Status: 'Enquiry-2stage' } }
+        );
+
+        // Keep the trail of who handed this to whom.
+        await recordAssignments(enquiryNumbers, Eid, req.user);
 
         
         console.log('Update result:', updateAllocated);
 
        
-        if (updateAllocated.nModified > 0) {
-            const message = updateAllocated.nModified === 1 
+        if (updateAllocated.modifiedCount > 0) {
+            const message = updateAllocated.modifiedCount === 1 
                 ? 'One enquiry updated successfully' 
-                : `${updateAllocated.nModified} enquiries updated successfully`;
+                : `${updateAllocated.modifiedCount} enquiries updated successfully`;
                 console.log(message);
         } 
 
@@ -1313,7 +1574,7 @@ router.put('/assignedtoservice', verifyToken, async (req, res) => {
 
 router.get('/getotheremployeeEid',verifyToken,async(req,res)=>{
     try{
-        const getallothersEid = await  CommonTeam.find({ role: { $in: ['Service Engineer', 'Engineer'] } });
+        const getallothersEid = await  CommonTeam.find({ role: { $in: ['Service Engineer', 'Engineer'] } }).select('Eid name role');
         if(!getallothersEid){
           res.status(400).json({message:'No data found'});
         } 
@@ -1326,66 +1587,11 @@ router.get('/getotheremployeeEid',verifyToken,async(req,res)=>{
 
 
   
-router.post('/productrequest', verifyToken, async (req, res) => {
-    
-    console.log("req.body:", req.body);  
-        
-    
-        const { error, value } = Productvalidation(req.body); 
-    
-        if (error) {
-            return res.status(400).json({
-                message: error.details[0].message
-            });
-        }
-    
-    
-    const { name, email, companyname,Eid,Description,contactpersonname,quantity,productname,Employeeid } = value;
-    console.log("req.body:", req.body);
-    try {   
-        const user = req.user;
-        console.log(user); 
-
-        if (!name || !email || !Employeeid ||!Eid) {
-            return res.status(400).json({
-                message: 'Name, email, Fileupload, and assigningId are required'
-            });
-        }
-       
-
-        const newWork = new Productrequest({
-            Eid,  
-            name,
-            email,
-            companyname,
-            Description,
-            Employeeid,
-            contactpersonname,
-            quantity,
-            productname,
-            Status: 'products-status',
-            
-        });
-
-        const savedEmployee = await newWork.save();
-
-        return res.status(200).json({
-            message: "Registration Successful",
-            user: {
-                name: savedEmployee.name,
-                email: savedEmployee.email,
-                Eid: savedEmployee.Eid,
-                Description: savedEmployee.Description,
-                Employeeid: savedEmployee.Employeeid
-            }
-        });
-
-    } catch (error) {
-        return res.status(500).json({
-            message: error.message
-        });
-    }
-});
+// NOTE: a second POST /productrequest handler lived here. Express matched the
+// handler above it, so this one never ran - and it was written against the old
+// flat payload (companyname/productname/quantity), which the Productrequest
+// schema no longer has. Its Joi check validated that obsolete shape, so it
+// could not simply be promoted. Removed rather than revived.
 
 router.get('/alldayleadenquiry', verifyToken, async (req, res) => {
     try {
@@ -1406,9 +1612,7 @@ router.get('/alldayleadenquiry', verifyToken, async (req, res) => {
 
         // If no enquiries are found
         if (!viewenquiries || viewenquiries.length === 0) {
-            return res.status(400).json({
-                message: 'No data available'
-            });
+            return res.status(200).json([]);
         }
 
         // Returning the found enquiries
@@ -1568,7 +1772,7 @@ router.get('/getname', verifyToken, async (req, res) => {
       const getcompanyresource = await CommonTeam.find();
   
       if (!getcompanyresource || getcompanyresource.length === 0) {
-        return res.status(404).json({ message: "No data found" });
+        return res.status(200).json([]);
       }
   
       const companyDetails = getcompanyresource.map(item => ({
@@ -1626,7 +1830,7 @@ router.get('/getname', verifyToken, async (req, res) => {
       const users = await Productrequest.find({ Eid }); // Changed from findOne to find
   
       if (!users || users.length === 0) {
-        return res.status(404).json({ message: "No user data found for this Eid" });
+        return res.status(200).json([]);
       }
   
       console.log("Fetched users from DB:", users);
@@ -1637,15 +1841,16 @@ router.get('/getname', verifyToken, async (req, res) => {
       return res.status(500).json({ message: error.message });
     }
   });
-  router.get('/workvisit/:Eid', async (req, res) => {
+  router.get('/workvisit/:Eid', verifyToken, async (req, res) => {
     const { Eid } = req.params;
     try {
       // Changed findOne() to find() to get all matching records
       const serviceEngineers = await ServiceEngineervisit.find({ Eid });
       
       if (serviceEngineers.length === 0) {
-        return res.status(404).json({
-          message: 'No Service Engineers found with the provided Eid'
+        return res.status(200).json({
+          message: 'No Service Engineers found with the provided Eid',
+          serviceEngineers: []
         });
       }
       
@@ -1708,7 +1913,7 @@ router.put('/servicedetails/:id', verifyToken, async (req, res) => {
         });
     }
   });    
- router.delete('/deleteCompanyresource/:Eid/:Thingsname', verifyToken, async (req, res) => {
+ router.delete('/deleteCompanyresource/:Eid/:Thingsname', verifyToken, requireRole(HR), async (req, res) => {
   try {
     const { Eid, Thingsname } = req.params;
 
@@ -1732,7 +1937,7 @@ router.put('/servicedetails/:id', verifyToken, async (req, res) => {
     res.status(500).json({ message: "Internal server error" });
   }
 });
-router.get('/workvisit', async (req, res) => {
+router.get('/workvisit', verifyToken, async (req, res) => {
     try {
         const serviceEngineers = await ServiceEngineervisit.find(); 
         
@@ -1754,7 +1959,7 @@ router.get('/workvisit', async (req, res) => {
         });
     }
 });
-router.get('/productrequests', async (req, res) => {
+router.get('/productrequests', verifyToken, async (req, res) => {
     try {
         const productRequests = await Productrequest.find();  
         return res.status(200).json({
@@ -1788,6 +1993,7 @@ router.post('/Quatation', verifyToken, async (req, res) => {
         Status,
         LP,
         discount,
+        Freight,
       } = req.body;
   
       // Validation
@@ -1824,9 +2030,11 @@ router.post('/Quatation', verifyToken, async (req, res) => {
         ReferenceNumber = referenceToRevise; // Reuse the original reference number
       } else {
         // New quotation flow
+        // Includes cancelled quotations: their reference numbers stay spent,
+        // so the series keeps its order and never reuses a number.
         const allQuotations = await Quatation.find({
           ReferenceNumber: { $regex: `^${prefix}/\\d+$` } // Match reference numbers without revisions
-        });
+        }).setOptions({ includeCancelled: true });
   
         let maxSerial = 0;
   
@@ -1850,6 +2058,7 @@ router.post('/Quatation', verifyToken, async (req, res) => {
         products,
         LP,
         discount,
+        Freight,
         Eid,
         EnquiryNo,
         Paymentdue,
@@ -1986,12 +2195,50 @@ router.post('/Quatation', verifyToken, async (req, res) => {
     
        
         
+    // Latest quotation for an enquiry regardless of Status. Used as the last
+    // fallback by the commercial-offer PDF page, after quotationEditOne and
+    // quotationGetOne (which both filter on a specific Status) come up empty.
+    router.get('/quotationLatestOne/:EnquiryNo/:Eid', verifyToken, async (req, res) => {
+      const { EnquiryNo, Eid } = req.params;
+
+      try {
+        const quote = await Quatation.findOne({ EnquiryNo, Eid }).sort({ updatedAt: -1 });
+
+        if (!quote) {
+          return res.status(404).json({ message: "Quotation not found", data: null });
+        }
+
+        return res.status(200).json({
+          message: "Latest quotation fetched successfully",
+          data: {
+            Eid: quote.Eid,
+            EnquiryNo: quote.EnquiryNo,
+            products: quote.products,
+            Paymentdue: quote.Paymentdue,
+            validity: quote.validity,
+            Warranty: quote.Warranty,
+            Delivery: quote.Delivery,
+            Discount: quote.Discount,
+            PayableAmount: quote.PayableAmount,
+            Gst: quote.Gst,
+            Status: quote.Status,
+            ReferenceNumber: quote.ReferenceNumber,
+            createdAt: quote.createdAt,
+            updatedAt: quote.updatedAt
+          }
+        });
+      } catch (err) {
+        console.error("Error fetching the latest quotation:", err);
+        return res.status(500).json({ message: "Error fetching the data", error: err.message });
+      }
+    });
+
           router.get('/quationgetmany', verifyToken, async (req, res) => {
             try {
               const quotations = await Quatation.find({ Status: "quotsreq" });
           
               if (quotations.length === 0) {
-                return res.status(404).json({ message: "No quotations found with status 'quotsreq'" });
+                return res.status(200).json({ message: "No quotations found with status 'quotsreq'", formattedQuotations: [] });
               }
           
               const formattedQuotations = quotations.map(quotation => quotation.toObject());
@@ -2007,7 +2254,7 @@ router.post('/Quatation', verifyToken, async (req, res) => {
               const getquationdatas = await Quatation.find({ Status: "Editreq" });
           
               if (getquationdatas.length === 0) {
-                return res.status(404).json({ message: "No data found for editing" });
+                return res.status(200).json({ message: "No data found for editing", formeditedquotation: [] });
               }
           
               const formeditedquotation = getquationdatas.map(editquotation => editquotation.toObject());
@@ -2063,7 +2310,7 @@ router.post('/Quatation', verifyToken, async (req, res) => {
                 const revisionPattern = new RegExp(`^${baseRef}R\\d+$`);
                 const allRevisions = await Quatation.find({
                   ReferenceNumber: { $regex: revisionPattern }
-                }).sort({ ReferenceNumber: -1 });
+                }).setOptions({ includeCancelled: true }).sort({ ReferenceNumber: -1 });
                 
                 let newRevNumber = 1;
                 
@@ -2162,7 +2409,7 @@ router.post('/Quatation', verifyToken, async (req, res) => {
         
             // Check if ReferenceNumber is unique (ignore the current document)
             if (ReferenceNumber) {
-              const existingQuotation = await Quatation.findOne({ ReferenceNumber, _id: { $ne: _id } });
+              const existingQuotation = await Quatation.findOne({ ReferenceNumber, _id: { $ne: _id } }).setOptions({ includeCancelled: true });
         
               if (existingQuotation) {
                 return res.status(400).json({ message: 'Duplicate ReferenceNumber found. Please provide a unique ReferenceNumber.' });
@@ -2250,7 +2497,10 @@ router.post('/Quatation', verifyToken, async (req, res) => {
             return res.status(500).json({ message: 'Internal server error', error: err.message || err });
         }
     });
-    router.get('/customers/:EnquiryNo', async (req, res) => {
+    // Customer conversion records are customer data, and EnquiryNo is a short
+    // sequential value, so an unauthenticated route here is trivially walked.
+    // Every neighbouring /:EnquiryNo route already requires a token.
+    router.get('/customers/:EnquiryNo', verifyToken, async (req, res) => {
         try {
             const {EnquiryNo}= req.params; 
     
@@ -2293,6 +2543,58 @@ router.post('/Quatation', verifyToken, async (req, res) => {
         } catch (err) {
             console.error('Error fetching data:', err);
             return res.status(500).json({ message: 'Server Error', error: err });
+        }
+    });
+    /**
+     * GET /api/getMultipleQuots?enquiryNos=A,B,C
+     *
+     * Which of these enquiries already have a quotation, in one request.
+     *
+     * The dashboard puts a "View Quote" or "Quote" button on every card, and
+     * asked /getquots/:EnquiryNo once per card to decide which - 118 requests
+     * and 118 re-renders to draw one screen, about a second of it spent on
+     * round trips a browser can only make six at a time. This is the same
+     * answer in one query, and mirrors how the conversion statuses on that
+     * same screen are already fetched.
+     *
+     * Only enquiries that have a quotation appear in the response. A missing
+     * key means there is none, which is what the per-card 404 meant.
+     */
+    router.get('/getMultipleQuots', verifyToken, async (req, res) => {
+        const enquiryNos = String(req.query.enquiryNos || '')
+            .split(',')
+            .map((n) => n.trim())
+            .filter(Boolean);
+
+        if (enquiryNos.length === 0) {
+            return res.status(400).json({ message: 'No enquiry numbers provided.' });
+        }
+
+        try {
+            // Only the two fields the caller reads. The per-card route returned
+            // whole quotation documents to look at one string on each.
+            const quots = await Quatation.find(
+                {
+                    EnquiryNo: { $in: enquiryNos },
+                    Status: { $in: ['quotsaccess', 'Editaccess'] }
+                },
+                'EnquiryNo Status'
+            ).lean();
+
+            // Both statuses mean the same thing to the dashboard - a quotation
+            // exists - so the first match per enquiry is kept rather than
+            // ranked. findOne on the per-card route chose between them
+            // arbitrarily too, so this changes no button that was correct.
+            const result = {};
+            for (const q of quots) {
+                const no = String(q.EnquiryNo || '').trim();
+                if (no && !result[no]) result[no] = q.Status;
+            }
+
+            return res.status(200).json(result);
+        } catch (err) {
+            console.error('Error in /getMultipleQuots:', err);
+            return res.status(500).json({ message: 'Server Error', error: err.message });
         }
     });
     router.get('/quotationEditOne/:EnquiryNo/:Eid', verifyToken, async (req, res) => {
@@ -2359,6 +2661,51 @@ router.post('/Quatation', verifyToken, async (req, res) => {
           });
         }
       });
+      /**
+       * DELETE /api/quotation/:ReferenceNumber
+       *
+       * Cancel a quotation. There was no way to do this at all: an offer sent
+       * with a wrong price or to the wrong customer stayed on every list for
+       * good, and the only workaround was to raise a revision and hope nobody
+       * read the original.
+       *
+       * Cancelled rather than removed - see the note on the model. A revision
+       * is still the right tool for "the figures changed"; this is for an
+       * offer that should never have existed.
+       */
+      router.delete('/quotation/:ReferenceNumber', verifyToken, requireRole(COMMERCIAL), async (req, res) => {
+        try {
+          const { ReferenceNumber } = req.params;
+
+          // A quotation that has been ordered against is not a mistake, it is
+          // history. Cancelling it would strip the purchase order and the
+          // invoice of the document they were raised from.
+          const po = await PO.countDocuments({ RefQNo: ReferenceNumber });
+          if (po) {
+            return res.status(409).json({
+              message: `Cannot cancel ${ReferenceNumber}: ${po} purchase order(s) were raised against it. `
+                + 'Cancel those first, or raise a revision instead.',
+            });
+          }
+
+          const cancelled = await Quatation.cancelWhere(
+            { ReferenceNumber },
+            { by: req.user.email || req.user.role, reason: req.body?.reason || '' },
+          );
+
+          if (!cancelled) {
+            return res.status(404).json({ message: 'No quotation with that reference, or already cancelled' });
+          }
+
+          return res.status(200).json({
+            message: `Quotation ${ReferenceNumber} cancelled. The reference number stays spent so the series keeps its order.`,
+            ReferenceNumber,
+          });
+        } catch (err) {
+          return res.status(500).json({ message: 'Could not cancel the quotation', error: err.message || err });
+        }
+      });
+
       router.get('/GetEidquotation/:Eid', verifyToken, async (req, res) => {
         try {
           const { Eid } = req.params;

@@ -18,9 +18,21 @@ const {
 
 const router = express.Router();
 
+/**
+ * Who may work the email lead queue.
+ *
+ * The Lead filler does the work; the sales head and the MD need to see what is
+ * sitting in it and act on it when nobody is at the desk. Sales employees are
+ * deliberately excluded - they receive enquiries once assigned, and letting
+ * them pick from the raw queue would route around the assignment step.
+ */
+const EMAIL_LEAD_ROLES = ['Lead filler', 'sales head', 'md'];
+
 function requireLeadFiller(req, res, next) {
-  if (req.user.role !== 'Lead filler') {
-    return res.status(403).json({ message: 'Permission denied, only Lead filler can use email leads' });
+  if (!EMAIL_LEAD_ROLES.includes(req.user.role)) {
+    return res.status(403).json({
+      message: 'Permission denied, only Lead filler, sales head or MD can use email leads',
+    });
   }
   next();
 }
@@ -240,6 +252,76 @@ router.put('/drafts/:id', verifyToken, requireLeadFiller, async (req, res) => {
   }
 });
 
+/**
+ * Take a draft out of the queue without creating an enquiry.
+ *
+ * Not everything that reaches the mailbox is a lead: supplier circulars,
+ * newsletters, replies in an existing thread, outright spam. Without a way to
+ * say so, the queue only grows and people stop trusting it.
+ *
+ * The row is updated, never deleted. Deduplication keys on the message id, so
+ * a deleted row means the next scan captures the same junk all over again.
+ */
+const DISMISS_REASONS = ['Spam', 'Not an enquiry', 'Duplicate', 'Supplier or marketing', 'Other'];
+
+router.put('/drafts/:id/dismiss', verifyToken, requireLeadFiller, async (req, res) => {
+  try {
+    const reason = String(req.body?.reason || '').trim();
+    if (!DISMISS_REASONS.includes(reason)) {
+      return res.status(400).json({
+        message: `reason must be one of: ${DISMISS_REASONS.join(', ')}`,
+      });
+    }
+
+    const note = String(req.body?.note || '').trim().slice(0, 500);
+
+    const draft = await EmailLeadDraft.findById(req.params.id);
+    if (!draft) {
+      return res.status(404).json({ message: 'Draft not found' });
+    }
+    // An enquiry already exists for this one; dismissing it would hide a real
+    // record rather than clear junk.
+    if (draft.status === 'created') {
+      return res.status(409).json({
+        message: `This draft already became enquiry ${draft.createdEnquiryNo || ''}`.trim(),
+      });
+    }
+
+    draft.status = 'dismissed';
+    draft.dismissedReason = note ? `${reason} — ${note}` : reason;
+    draft.dismissedBy = req.user?.email || '';
+    draft.dismissedAt = new Date();
+    await draft.save();
+
+    return res.status(200).json({ message: `Dismissed as ${reason.toLowerCase()}`, draft });
+  } catch (err) {
+    return res.status(500).json({ message: err.message });
+  }
+});
+
+/** Put a dismissed draft back in the queue - dismissing is a judgement call. */
+router.put('/drafts/:id/restore', verifyToken, requireLeadFiller, async (req, res) => {
+  try {
+    const draft = await EmailLeadDraft.findById(req.params.id);
+    if (!draft) {
+      return res.status(404).json({ message: 'Draft not found' });
+    }
+    if (draft.status !== 'dismissed') {
+      return res.status(409).json({ message: 'That draft is not dismissed' });
+    }
+
+    draft.status = 'draft';
+    draft.dismissedReason = '';
+    draft.dismissedBy = '';
+    draft.dismissedAt = null;
+    await draft.save();
+
+    return res.status(200).json({ message: 'Restored to the queue', draft });
+  } catch (err) {
+    return res.status(500).json({ message: err.message });
+  }
+});
+
 router.post('/drafts/:id/create-enquiry', verifyToken, requireLeadFiller, async (req, res) => {
   try {
     const draft = await EmailLeadDraft.findById(req.params.id);
@@ -259,8 +341,39 @@ router.post('/drafts/:id/create-enquiry', verifyToken, requireLeadFiller, async 
       return res.status(400).json({ message: 'Required fields are missing', missingFields });
     }
 
-    if (!req.body.Eid) {
-      return res.status(400).json({ message: 'Sales Head ID is required' });
+    // No owner given? Let the assignment rules pick one, and record why.
+    let ownerEid = req.body.Eid;
+    let assignmentReason = 'Chosen by the person creating the enquiry';
+    if (!ownerEid) {
+      try {
+        const { decideAssignment, factsFromLead } = await import('../src/modules/assignment/rules.ts');
+        const AssignmentRule = require('../Model/AssignmentRule');
+        const CommonTeam = require('../Model/CommonTeam');
+        const [rules, candidates, counts] = await Promise.all([
+          AssignmentRule.find({ active: true }).sort({ priority: 1 }).lean(),
+          CommonTeam.find({ role: 'Sales Employee' }, 'Eid name role').lean(),
+          HeadEnquiry.aggregate([
+            { $match: { Status: { $in: ['Enquiry-1stage', 'Enquiry-2stage'] } } },
+            { $group: { _id: '$Eid', n: { $sum: 1 } } },
+          ]),
+        ]);
+        const openCounts = {};
+        for (const r of counts) if (r._id) openCounts[String(r._id)] = r.n;
+        const itemText = (draft.requestedItems || []).map((i) => i.text).join(' ');
+        const decision = decideAssignment({
+          facts: factsFromLead(extractedLead, `${draft.subject || ''} ${itemText}`),
+          rules, candidates, openCounts,
+        });
+        ownerEid = decision.Eid;
+        assignmentReason = decision.reason;
+      } catch (assignErr) {
+        console.error('auto-assignment failed:', assignErr);
+      }
+    }
+    if (!ownerEid) {
+      return res.status(400).json({
+        message: 'No owner was given and no sales employee could be assigned automatically',
+      });
     }
 
     const randomId = Math.floor(Math.random() * 1000000);
@@ -269,7 +382,7 @@ router.post('/drafts/:id/create-enquiry', verifyToken, requireLeadFiller, async 
       ...extractedLead,
       Status: 'Enquiry-1stage',
       EnquiryNo: enquirynumber,
-      Eid: req.body.Eid,
+      Eid: ownerEid,
       createdBy: req.user.role,
     });
 
@@ -281,6 +394,8 @@ router.post('/drafts/:id/create-enquiry', verifyToken, requireLeadFiller, async 
 
     return res.status(200).json({
       message: 'Enquiry created from email draft',
+      assignedTo: ownerEid,
+      assignmentReason,
       data: headEnquiry,
       draft,
     });

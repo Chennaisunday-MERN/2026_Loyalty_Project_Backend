@@ -3,6 +3,7 @@ const SalesOrder = require('../Model/SalesOrder');
 const verifytoken = require('../VerifyToken');
 const router = express.Router();
 const Inventory = require('../Model/Inventory');
+const { requireRole, COMMERCIAL } = require('./_requireRole');
 
 router.post('/create-salesorder', verifytoken, async (req, res) => {
   try {
@@ -10,6 +11,10 @@ router.post('/create-salesorder', verifytoken, async (req, res) => {
 
     if (!salesOrderDetails || !salesOrderDetails.customerName || !salesOrderDetails.quoteNumber || !salesOrderDetails.salesOrderDate || !salesOrderDetails.status) {
       return res.status(400).json({ error: 'Missing required sales order details.' });
+    }
+
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: 'At least one line item is required.' });
     }
 
     const randomNum = Math.floor(100 + Math.random() * 900); 
@@ -68,6 +73,14 @@ router.post('/create-salesorder', verifytoken, async (req, res) => {
     res.status(201).json({ message: 'Sales order created successfully', salesOrder: newSalesOrder });
   } catch (error) {
     console.error('Error creating sales order:', error);
+    // A schema validation failure is a bad request, not a server fault - report
+    // which fields were wrong instead of a bare 500.
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({
+        error: 'Sales order validation failed.',
+        details: Object.values(error.errors).map((e) => e.message),
+      });
+    }
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -80,7 +93,7 @@ router.get('/salesorders/:eid', verifytoken, async (req, res) => {
     const salesOrders = await SalesOrder.find({ Eid: eid });
 
     if (salesOrders.length === 0) {
-      return res.status(404).json({ message: 'No sales orders found for this Eid' });
+      return res.status(200).json([]);
     }
 
     res.status(200).json(salesOrders);
@@ -101,5 +114,29 @@ router.get('/salesorders', verifytoken, async (req, res) => {
   }
 });
 
+
+/**
+ * DELETE /api-salesorder/:salesOrderId
+ *
+ * Withdraw a sales order. There was no way to do this: a sales order raised
+ * against the wrong quotation stayed on the admin list permanently.
+ */
+router.delete('/:salesOrderId', verifytoken, requireRole(COMMERCIAL), async (req, res) => {
+  try {
+    const { salesOrderId } = req.params;
+    const cancelled = await SalesOrder.cancelWhere(
+      { salesOrderId },
+      { by: req.user?.email || req.user?.role || '', reason: req.body?.reason || '' },
+    );
+
+    if (!cancelled) {
+      return res.status(404).json({ message: 'No sales order with that id, or already cancelled' });
+    }
+
+    return res.status(200).json({ message: `Sales order ${salesOrderId} cancelled`, salesOrderId });
+  } catch (error) {
+    return res.status(500).json({ message: 'Could not cancel the sales order', error: error.message });
+  }
+});
 
 module.exports = router;

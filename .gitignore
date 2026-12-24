@@ -23,3 +23,14 @@ dist-ssr
 *.sln
 *.sw?
 
+
+# Secrets. This file was tracked once, so every value in it is already in git
+# history - untracking is not enough, the credentials have to be rotated.
+.env
+.env.*
+!.env.example
+
+# Employee documents, quotation PDFs and anything else uploaded through the
+# app. These are HR and customer records, and they belong in object storage,
+# not in a git repository.
+Assests/

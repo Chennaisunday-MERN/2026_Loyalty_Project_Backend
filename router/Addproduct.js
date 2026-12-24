@@ -12,9 +12,12 @@ router.post('/add-product', verifyToken ,async (req, res) => {
         if (req.user.role !== 'Stock Filler') {
             return res.status(403).json({ message: 'Access denied. You do not have permission to access this page.' });
         }
-        if (!Itemcode || !Model || !price || !Brand || !Inward || !Outward || !Current) {
+        const missing = [['Itemcode', Itemcode], ['Model', Model], ['price', price], ['Brand', Brand],
+            ['Inward', Inward], ['Outward', Outward], ['Current', Current]]
+            .filter(([, v]) => v === undefined || v === null || v === '');
+        if (missing.length) {
             return res.status(400).json({
-                message: 'Inventory field is required'
+                message: `Inventory field is required: ${missing.map(([k]) => k).join(', ')}`
             });
         }
 
@@ -45,7 +48,7 @@ router.post('/add-product', verifyToken ,async (req, res) => {
 
  
  
- router.get('/get-product',async (req,res) => {
+ router.get('/get-product', verifyToken, async (req,res) => {
      try {
         
          const stocks = await Product.find();
@@ -58,12 +61,12 @@ router.post('/add-product', verifyToken ,async (req, res) => {
  });
  
  
- router.put('/update/:id',async (req,res) => {
+ router.put('/update/:id', verifyToken, async (req,res) => {
      try {
-        if(req.user && req.user.role !== "Stock Filler"){
+        if(!['Stock Filler','md'].includes(req.user.role)){
             return res.status(403).json({ message: 'Access denied. You do not have permission to access this page.' });
         }
-         const updatedstock = await Product.findByIdAndUpdate(req.params.id , req.body)
+         const updatedstock = await Product.findByIdAndUpdate(req.params.id , req.body, { new: true, runValidators: true })
          res.status(200).json(updatedstock)
      } catch (error) {
          res.status(500).json({
@@ -73,9 +76,9 @@ router.post('/add-product', verifyToken ,async (req, res) => {
  });
  
  
- router.delete('/delete/:id', async (req,res) => {
+ router.delete('/delete/:id', verifyToken, async (req,res) => {
      try {
-        if(req.user && req.user.role !== "Stock Filler"){
+        if(!['Stock Filler','md'].includes(req.user.role)){
             return res.status(403).json({ message: 'Access denied. You do not have permission to access this page.' });
         }
          const deleteproduct = await Product.findByIdAndDelete(req.params.id)

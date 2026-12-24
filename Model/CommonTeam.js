@@ -66,5 +66,15 @@ const CommonTeam = new mongoose.Schema({
    
    
 },{timestamps:true});
+
+// Removing an employee must not orphan their work. An Eid is referenced by
+// enquiries, quotations, purchase orders and sales orders, and a hard delete
+// here would break the same way deleting enquiries once broke the funnel.
+// So a removed employee is marked cancelled and hidden from every normal
+// query by a schema hook - including the assignment engine's roster, which
+// therefore stops offering them new work without needing to know about this.
+const cancellable = require('./_cancellable');
+cancellable(CommonTeam);
+
 module.exports = mongoose.model('Alluserprofile',CommonTeam);
 

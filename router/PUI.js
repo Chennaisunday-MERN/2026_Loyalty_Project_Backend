@@ -2,6 +2,7 @@ const express = require("express");
 const verifytoken = require('../VerifyToken');
 const Invoice = require('../Model/PI');
 const { v4: uuidv4 } = require('uuid');
+const { requireRole, COMMERCIAL } = require('./_requireRole');
 
 const router = express.Router();
 
@@ -13,10 +14,12 @@ function generateUniquePiId() {
 // Generate next base reference number
 async function getNewBaseRef(financialYear) {
   // Only get base invoices (not revisions)
+  // Includes cancelled invoices: their reference numbers are spent.
   const baseInvoices = await Invoice.find({
     financialYear,
     referenceNumber: { $not: /R\d+$/ } // Ignore revisions
   })
+    .setOptions({ includeCancelled: true })
     .sort({ createdAt: -1 })
     .limit(1);
 
@@ -37,7 +40,7 @@ async function getNewBaseRef(financialYear) {
 async function getRevisionRef(baseRef) {
   const allVersions = await Invoice.find({
     referenceNumber: new RegExp(`^${baseRef}R\\d+$`)
-  });
+  }).setOptions({ includeCancelled: true });
 
   let nextRevision = 1;
   if (allVersions.length > 0) {
@@ -174,17 +177,22 @@ router.put('/:piId', verifytoken, async (req, res) => {
 });
 
 // DELETE invoice by piId
-router.delete('/:piId', verifytoken, async (req, res) => {
+router.delete('/:piId', verifytoken, requireRole(COMMERCIAL), async (req, res) => {
   const { piId } = req.params;
 
   try {
-    const deletedInvoice = await Invoice.findOneAndDelete({ piId });
+    // A proforma feeds the books, so it is cancelled rather than destroyed:
+    // the audit trail has to survive.
+    const cancelled = await Invoice.cancelWhere(
+      { piId },
+      { by: req.user?.email || '', reason: req.body?.reason || '' },
+    );
 
-    if (!deletedInvoice) {
-      return res.status(404).json({ message: 'Invoice not found' });
+    if (!cancelled) {
+      return res.status(404).json({ message: 'Invoice not found, or already cancelled' });
     }
 
-    res.status(200).json({ message: 'Invoice deleted successfully' });
+    res.status(200).json({ message: 'Invoice cancelled', piId });
   } catch (error) {
     console.error('Error deleting invoice:', error);
     res.status(500).json({ message: 'Server error', error: error.message });

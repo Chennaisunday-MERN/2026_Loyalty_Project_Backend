@@ -8,6 +8,7 @@ const Customerconverstion = require('../Model/Customerconvertion')
 const CustomerNotConvert = require('../Model/CustomerNotConverted');
 const CustomerNotConverted = require('../Model/CustomerNotConverted');
 const { date } = require('joi');
+const { requireRole, COMMERCIAL } = require('./_requireRole');
 
 router.post('/customerconvert', verifytoken, async (req, res) => {
     try {
@@ -244,9 +245,7 @@ router.post('/customerconvert', verifytoken, async (req, res) => {
                 }).select(' customerconvert AddressDetails createdAt');  
         
                 if (!viewenquiries || viewenquiries.length === 0) {
-                    return res.status(400).json({
-                        message: 'No data available'
-                    });
+                    return res.status(200).json([]);
                 }
                 console.log('viewleadenquiryesdetails', viewenquiries);
         
@@ -270,9 +269,7 @@ router.post('/customerconvert', verifytoken, async (req, res) => {
               })
           
               if (!viewenquiries || viewenquiries.length === 0) {
-                return res.status(400).json({
-                  message: 'No data available'
-                });
+                return res.status(200).json([]);
               }
           
               console.log('viewleadenquiryesdetails', viewenquiries);
@@ -293,7 +290,7 @@ router.post('/customerconvert', verifytoken, async (req, res) => {
                 const customers = await CustomerNotConverted.find({ Eid: Eid });
         
                 if (customers.length === 0) {
-                    return res.status(404).json({ message: 'No customers found for the provided Eid' });
+                    return res.status(200).json([]);
                 }
         
                 res.status(200).json(customers);  
@@ -338,116 +335,96 @@ router.post('/customerconvert', verifytoken, async (req, res) => {
             }
         });
         
+        /**
+         * GET /api/cc/getMultipleEnquiryStatuses?enquiryNos=A,B,C
+         *
+         * What happened to each enquiry: converted, lost, or still open.
+         *
+         * This used to answer only "should the buttons be hidden", and worked
+         * it out by matching a conversion record on client name, mobile number
+         * and every line of the address being byte-identical to the enquiry.
+         * Two problems with that. It broke whenever an address was tidied up
+         * on one side and not the other - a comma was enough. And it could
+         * only ever report "converted": a lost deal looked exactly like an
+         * open one, so the Convert and Lost buttons stayed on a card whose
+         * outcome had already been recorded.
+         *
+         * A conversion record already carries the EnquiryNo it belongs to, so
+         * that is what is matched on now, and the lost-deal collection is read
+         * alongside it. The old shouldHideButtons flag is still returned so
+         * nothing that depends on it breaks.
+         */
         router.get('/getMultipleEnquiryStatuses', verifytoken, async (req, res) => {
-            const enquiryNos = req.query.enquiryNos?.split(',') || [];
-          
+            const enquiryNos = String(req.query.enquiryNos || '').split(',').map((n) => n.trim()).filter(Boolean);
+
             if (enquiryNos.length === 0) {
               return res.status(400).json({ message: 'No enquiry numbers provided.' });
             }
-          
+
             try {
-              console.log("Received enquiryNos:", enquiryNos);
-          
-              const headEnquiries = await HeadEnquiry.find({ EnquiryNo: { $in: enquiryNos } }).lean();
-          
-              // Map EnquiryNo to corresponding head data
-              const headMap = {};
-              headEnquiries.forEach(enq => {
-                headMap[enq.EnquiryNo] = enq;
-              });
-          
-              const result = {};
-          
-              for (const EnquiryNo of enquiryNos) {
-                const head = headMap[EnquiryNo];
-          
-                if (!head) {
-                  result[EnquiryNo] = { shouldHideButtons: false };
-                  continue;
-                }
-          
-                // Extract required fields
-                const headClientName = head?.LeadDetails?.clientName || '';
-                const headMobile = head?.ContactDetails?.MobileNumber || '';
-                const headAddress = head?.AddressDetails || {};
-          
-                const {
-                  Address = '',
-                  Country = '',
-                  City = '',
-                  PostalCode = '',
-                  State = ''
-                } = headAddress;
-          
-                console.log("Searching for matches with:", {
-                  clientName: headClientName,
-                  mobile: headMobile,
-                  Address,
-                  Country,
-                  City,
-                  PostalCode,
-                  State
-                });
-          
-                let shouldHide = false;
-          
-                const addressQuery = {
-                  'AddressDetails.Address': Address,
-                  'AddressDetails.Country': Country,
-                  'AddressDetails.City': City,
-                  'AddressDetails.PostalCode': PostalCode,
-                  'AddressDetails.State': State
-                };
-          
-                const matchingConversions = await Customerconverstion.find({
-                  ...addressQuery,
-                  customerconvert: {
-                    $elemMatch: {
-                      clientName: headClientName,
-                      'CustomerDetails.MobileNumber': headMobile,
-                      Status: 'Enquiry-4thstage',
-                      Convertedstatus: 'yes'
-                    }
+              // Two queries for the whole page rather than two per card: this is
+              // called with every enquiry on the dashboard at once.
+              const [conversions, lost] = await Promise.all([
+                Customerconverstion.find(
+                  { 'customerconvert.EnquiryNo': { $in: enquiryNos } },
+                  'CustomerId companyName customerconvert',
+                ).lean(),
+                CustomerNotConverted.find({ EnquiryNo: { $in: enquiryNos } }, 'EnquiryNo remarks Eid updatedAt').lean(),
+              ]);
+
+              // EnquiryNo -> the conversion row that names it.
+              const convertedBy = new Map();
+              for (const doc of conversions) {
+                for (const row of doc.customerconvert || []) {
+                  const no = String(row?.EnquiryNo || '').trim();
+                  if (!no) continue;
+                  // Only a row actually marked converted counts. The array also
+                  // holds rows captured mid-conversion.
+                  if (String(row?.Convertedstatus || '').toLowerCase() === 'yes' || row?.Status === 'Enquiry-4thstage') {
+                    convertedBy.set(no, { doc, row });
                   }
-                }).lean();
-          
-                console.log(`Found ${matchingConversions.length} matching conversions for EnquiryNo ${EnquiryNo}`);
-          
-                for (const match of matchingConversions) {
-                  for (const convert of match.customerconvert || []) {
-                    const customerClientName = convert?.clientName || '';
-                    const customerMobile = convert?.CustomerDetails?.MobileNumber || '';
-                    const customerStatus = convert?.Status || '';
-                    const customerConverted = convert?.Convertedstatus || '';
-          
-                    const isMatching =
-                      customerClientName === headClientName &&
-                      customerMobile === headMobile &&
-                      customerStatus === 'Enquiry-4thstage' &&
-                      customerConverted === 'yes';
-          
-                    if (isMatching) {
-                      shouldHide = true;
-                      break;
-                    }
-                  }
-                  if (shouldHide) break;
                 }
-          
-                result[EnquiryNo] = { shouldHideButtons: shouldHide };
               }
-          
+
+              const lostBy = new Map(lost.map((l) => [String(l.EnquiryNo), l]));
+
+              const result = {};
+              for (const EnquiryNo of enquiryNos) {
+                const won = convertedBy.get(EnquiryNo);
+                const no = lostBy.get(EnquiryNo);
+
+                if (won) {
+                  result[EnquiryNo] = {
+                    outcome: 'converted',
+                    shouldHideButtons: true,
+                    CustomerId: won.doc?.CustomerId || '',
+                    companyName: won.doc?.companyName || won.row?.clientName || '',
+                    at: won.row?.updatedAt || won.doc?.updatedAt || null,
+                  };
+                } else if (no) {
+                  // A deal recorded as lost is a decision too, and the card has
+                  // to show it rather than offering to make it again.
+                  result[EnquiryNo] = {
+                    outcome: 'lost',
+                    shouldHideButtons: true,
+                    remarks: no.remarks || '',
+                    Eid: no.Eid || '',
+                    at: no.updatedAt || null,
+                  };
+                } else {
+                  result[EnquiryNo] = { outcome: 'open', shouldHideButtons: false };
+                }
+              }
+
               return res.json(result);
-          
             } catch (err) {
-              console.error("Error in /getMultipleEnquiryStatuses:", err);
+              console.error('Error in /getMultipleEnquiryStatuses:', err);
               return res.status(500).json({ message: 'Server error' });
             }
           });
-          
-        
-        
-        router.delete('/customernotconverted/:EnquiryNo', verifytoken, async (req, res) => {
+
+
+        router.delete('/customernotconverted/:EnquiryNo', verifytoken, requireRole(COMMERCIAL), async (req, res) => {
             const { EnquiryNo } = req.params;
             console.log("before deleteing the enquiryno",EnquiryNo);
             try {

@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const cancellable = require("./_cancellable");
 
 const purchaseOrderSchema = new mongoose.Schema({
   Eid: { type: String, required: true },
@@ -31,6 +32,39 @@ const purchaseOrderSchema = new mongoose.Schema({
   QDate: { type: String, required: true },
   GSTIN: { type: String, required: true },
   originalPoNumber: { type: String }, // NEW FIELD: reference to original if it's a revision
+
+  // ---- Who it is for ----------------------------------------------------
+  // SupplierName / GSTIN / Address above are the SUPPLIER's - a purchase
+  // order is addressed to them. This is the customer the goods are being
+  // bought for, carried from the enquiry through the quotation, so the buyer
+  // never retypes a delivery address and the PO can be traced to the order it
+  // serves. Not required: a PO can legitimately be raised for stock, with no
+  // customer behind it.
+  EnquiryNo: { type: String, trim: true, index: true },
+  customer: {
+    companyName: { type: String, trim: true },
+    clientName: { type: String, trim: true },
+    MobileNumber: { type: String, trim: true },
+    PrimaryMail: { type: String, trim: true },
+    Address: { type: String, trim: true },
+    City: { type: String, trim: true },
+    State: { type: String, trim: true },
+    PostalCode: { type: String, trim: true },
+    GSTIN: { type: String, trim: true },
+  },
+
+  // ---- Dispatch ---------------------------------------------------------
+  // Each time the order was mailed to the supplier. Appended to, never
+  // overwritten: a revised order is sent again and the earlier send still
+  // explains what the supplier is holding.
+  dispatches: [{
+    to: { type: String, trim: true },
+    subject: { type: String, trim: true },
+    sentAt: { type: Date, default: Date.now },
+    sentBy: { type: String, trim: true },
+  }],
 }, { timestamps: true });
+
+cancellable(purchaseOrderSchema);
 
 module.exports = mongoose.model("PO13", purchaseOrderSchema);

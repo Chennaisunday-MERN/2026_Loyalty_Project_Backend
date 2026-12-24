@@ -22,7 +22,7 @@ router.post('/forgetpassword-request',async(req,res)=>{
     try{
     const user = await CommonTeam.findOne({email});
     if(!user){
-        res.status(400).json({message:'User with this email does not exist.'});
+        return res.status(400).json({message:'User with this email does not exist.'});
     }
 
     const resettoken = crypto.randomBytes(32).toString('hex');
@@ -30,11 +30,16 @@ router.post('/forgetpassword-request',async(req,res)=>{
        user.resettokenexpiration = Date.now() + 2000000;
        await user.save();
 
-    const reseturl = `http://localhost:5173/passwordrest/${resettoken}`;   
+    let frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
+    while (frontendUrl.endsWith('/')) frontendUrl = frontendUrl.slice(0, -1);
+    // Query param, not a /passwordrest/<token> path segment: the frontend is a
+    // static export, where a dynamic segment needs generateStaticParams at
+    // build time and so could never match a token minted later.
+    const reseturl = `${frontendUrl}/passwordrest?token=${resettoken}`;
 
 
     const mailInformation = {
-        from:'gokulsree1618@gmail.com',
+        from: process.env.REQUESTEMAIL,
         to:email,
         subject:'Password Reset Request',
         text:`Click the link below to reset your password:\n\n${reseturl}`

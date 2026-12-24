@@ -1,5 +1,6 @@
 const mongoose = require("mongoose");
 const shortid = require ('shortid');
+const cancellable = require('./_cancellable');
 
 const SalesOrderSchema = new mongoose.Schema({
   Eid:{
@@ -27,7 +28,8 @@ const SalesOrderSchema = new mongoose.Schema({
     },
     status: { 
       type: String, 
-      enum: ["Pending", "Confirmed", "Shipped", "Delivered"], 
+      // Deliberately not an enum: the Sales Order form offers "Other" and
+      // sends a user-supplied status, which a fixed list would reject.
       required: true 
     },
     assignedTo: { 
@@ -119,5 +121,10 @@ const SalesOrderSchema = new mongoose.Schema({
   }
   
 },{timestamps:true});
+
+// Cancelled rather than destroyed: a sales order is the customer's
+// commitment and the document the invoice is raised against, so the
+// record has to survive being withdrawn.
+cancellable(SalesOrderSchema);
 
 module.exports = mongoose.model("SalesOrder", SalesOrderSchema);
