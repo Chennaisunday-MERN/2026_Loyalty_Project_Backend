@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "main": "app.js",
   "scripts": {
-    "test": "node --test src/**/*.test.ts",
+    "test": "node --test src/**/*.test.js",
     "start": "node app.js",
     "dev": "node app.js"
   },
@@ -29,6 +29,6 @@
     "uuid": "^14.0.0"
   },
   "engines": {
-    "node": ">=22.18"
+    "node": ">=18"
   }
 }

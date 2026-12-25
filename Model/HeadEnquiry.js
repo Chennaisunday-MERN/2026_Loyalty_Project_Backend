@@ -104,7 +104,7 @@ Status:{
 // stays visible, and so a drag can be undone by clearing this back to null.
 boardColumn:{
   type:String,
-  // Must list every column in board.ts COLUMNS. 'assigned' was missing, and
+  // Must list every column in board.js COLUMNS. 'assigned' was missing, and
   // since it is the column 98 of 117 cards sit in, dragging a card back to it
   // failed validation and the move returned a 500.
   enum:['new','assigned','quoted','po','converted','paid',null],

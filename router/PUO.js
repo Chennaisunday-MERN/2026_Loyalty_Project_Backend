@@ -5,7 +5,7 @@ const router = express.Router();
 const mongoose = require('mongoose');
 const { requireRole, PURCHASING } = require('./_requireRole');
 const multer = require('multer');
-const { mailTransport, mailFrom, mailConfigured } = require('../src/modules/mail/transport.ts');
+const { mailTransport, mailFrom, mailConfigured } = require('../src/modules/mail/transport');
 
 // The PDF is held in memory and attached directly - a purchase order does not
 // need to exist on the server's filesystem to be sent, and a file written

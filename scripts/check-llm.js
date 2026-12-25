@@ -9,8 +9,8 @@
  */
 require('dotenv').config();
 
-const { extractLead } = require('../src/modules/intake/extract.ts');
-const { providerChain, groqModel, geminiModel } = require('../src/modules/intake/llm.ts');
+const { extractLead } = require('../src/modules/intake/extract');
+const { providerChain, groqModel, geminiModel } = require('../src/modules/intake/llm');
 
 const EMAIL = {
   from: 'Ramesh Kumar <ramesh.kumar@sakthiengg.co.in>',

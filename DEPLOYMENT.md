@@ -50,12 +50,12 @@ in `next.config.mjs` is for; leave it on.
 
 ## 2. Set up the back end
 
-**Node 22.18 or newer is required.** `app.js` loads the newer modules as
-TypeScript directly (`require('./src/modules/.../x.ts')`), which only works on
-Node 22.18+/24. On an older Node the process does not start at all - it is the
-first thing to check if the app will not boot on the host. cPanel's Node
-selector often maxes out below that; if so use a VPS or a Node host offering
-22/24, or compile `src/` with `tsc` and require from `dist/` instead.
+**Any Node 18+ will do.** `src/` used to be TypeScript, loaded by `app.js`
+through Node's own type stripping (`require('./src/modules/.../x.ts')`), which
+pinned the app to Node 22.18 or newer - above what cPanel's Node selector
+usually offers, and the first thing to check when the app would not boot. Those
+modules are plain CommonJS JavaScript now, so that floor is gone and ordinary
+cPanel Node hosting is enough. No build step, no `tsc`, no `dist/`.
 
 ```bash
 cd /path/to/Loyaldupbackend
@@ -188,3 +188,4 @@ Then check by hand, because no script covers these:
 - **The Gmail Apps Script path** (`INTAKE_SECRET`, the tunnel scripts) now has a
   real public URL, so the tunnel is no longer needed for it. The mailbox in use
   (`info2@`) is on your own server, so IMAP remains the path that works.
+

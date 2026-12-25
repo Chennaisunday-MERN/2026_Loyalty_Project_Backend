@@ -9,7 +9,7 @@ const CommonTeam = require('../Model/CommonTeam');
 // against it - see DELETE /quotation/:ReferenceNumber.
 const PO = require('../Model/PO');
 const verifyToken = require('../VerifyToken');
-const { entryFor, appendAssignment } = require('../src/modules/assignment/history.ts');
+const { entryFor, appendAssignment } = require('../src/modules/assignment/history');
 const { requireRole, COMMERCIAL, HR } = require('./_requireRole');
 
 /**

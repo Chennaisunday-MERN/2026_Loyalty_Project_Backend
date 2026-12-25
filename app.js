@@ -16,18 +16,18 @@ const websiteSubmissions = require('./router/WebsiteSubmissions');
 const quotationEmail = require('./router/QuotationEmail');
 // New modules are written in TypeScript and run natively on Node 22.18+/24.
 // If the host runs an older Node, compile src/ with tsc and require from dist/.
-const intake = require('./src/modules/intake/intake.routes.ts').default;
-const availability = require('./src/modules/availability/availability.routes.ts').default;
-const invoicePrefill = require('./src/modules/invoice/prefill.routes.ts').default;
-const assignment = require('./src/modules/assignment/assignment.routes.ts').default;
-const assignmentChain = require('./src/modules/assignment/chain.routes.ts').default;
-const notifications = require('./src/modules/notifications/notifications.routes.ts').default;
-const payments = require('./src/modules/payments/payments.routes.ts').default;
-const quotationPrefill = require('./src/modules/quotation/quotation.routes.ts').default;
-const pipeline = require('./src/modules/pipeline/pipeline.routes.ts').default;
-const purchasePrefill = require('./src/modules/purchase/purchase.routes.ts').default;
-const replies = require('./src/modules/reply/reply.routes.ts').default;
-const assistant = require('./src/modules/assistant/assistant.routes.ts').default;
+const intake = require('./src/modules/intake/intake.routes');
+const availability = require('./src/modules/availability/availability.routes');
+const invoicePrefill = require('./src/modules/invoice/prefill.routes');
+const assignment = require('./src/modules/assignment/assignment.routes');
+const assignmentChain = require('./src/modules/assignment/chain.routes');
+const notifications = require('./src/modules/notifications/notifications.routes');
+const payments = require('./src/modules/payments/payments.routes');
+const quotationPrefill = require('./src/modules/quotation/quotation.routes');
+const pipeline = require('./src/modules/pipeline/pipeline.routes');
+const purchasePrefill = require('./src/modules/purchase/purchase.routes');
+const replies = require('./src/modules/reply/reply.routes');
+const assistant = require('./src/modules/assistant/assistant.routes');
 
 const app = express();
 const port = process.env.PORT || 5005;

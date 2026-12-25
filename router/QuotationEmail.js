@@ -2,7 +2,7 @@ const express = require('express');
 const multer = require('multer');
 const verifyToken = require('../VerifyToken');
 const Quotation = require('../Model/Quatation');
-const { mailTransport, mailFrom, mailConfigured } = require('../src/modules/mail/transport.ts');
+const { mailTransport, mailFrom, mailConfigured } = require('../src/modules/mail/transport');
 
 const router = express.Router();
 

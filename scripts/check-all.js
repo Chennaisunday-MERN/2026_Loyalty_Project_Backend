@@ -102,7 +102,7 @@ const get = async (path, role) => {
   /* ---------------- 3. mail ---------------- */
   head('3  MAIL');
   try {
-    const { testConnection } = require('../src/modules/intake/imap.ts');
+    const { testConnection } = require('../src/modules/intake/imap');
     const inb = await testConnection();
     inb.ok
       ? ok('Inbound  IMAP 993', inb.user + ' · ' + inb.total + ' messages')
@@ -112,7 +112,7 @@ const get = async (path, role) => {
   }
 
   try {
-    const { verifyMail, mailFrom } = require('../src/modules/mail/transport.ts');
+    const { verifyMail, mailFrom } = require('../src/modules/mail/transport');
     const out = await verifyMail();
     out.ok
       ? ok('Outbound SMTP', mailFrom() + ' via ' + out.via)

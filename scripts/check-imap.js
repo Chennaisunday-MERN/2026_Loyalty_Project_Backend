@@ -18,7 +18,7 @@ const line = (c = '-') => console.log('  ' + c.repeat(72));
 const show = (k, v) => console.log('  ' + String(k).padEnd(22) + (v === '' || v == null ? '—' : v));
 
 (async () => {
-  const { imapSettings, testConnection, scanMailbox } = require('../src/modules/intake/imap.ts');
+  const { imapSettings, testConnection, scanMailbox } = require('../src/modules/intake/imap');
 
   console.log();
   console.log('  COMPANY MAILBOX — IMAP check');

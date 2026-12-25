@@ -346,7 +346,7 @@ router.post('/drafts/:id/create-enquiry', verifyToken, requireLeadFiller, async 
     let assignmentReason = 'Chosen by the person creating the enquiry';
     if (!ownerEid) {
       try {
-        const { decideAssignment, factsFromLead } = await import('../src/modules/assignment/rules.ts');
+        const { decideAssignment, factsFromLead } = require('../src/modules/assignment/rules');
         const AssignmentRule = require('../Model/AssignmentRule');
         const CommonTeam = require('../Model/CommonTeam');
         const [rules, candidates, counts] = await Promise.all([
