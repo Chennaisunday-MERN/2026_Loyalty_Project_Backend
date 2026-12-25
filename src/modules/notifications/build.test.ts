@@ -43,11 +43,26 @@ test('a sales employee is not shown the approval queue', () => {
   assert.equal(items.length, 0);
 });
 
-test('a sales head sees the approval queue too', () => {
+test('a sales head sees the approval queue too, but only as information', () => {
+  // Only the MD can approve - the admin area is md-only - so the sales head is
+  // told without being handed a red badge for somebody else's decision, and is
+  // pointed at a board their role can actually open.
   const items = buildNotifications('sales head', {
     pendingQuotations: [{ _id: 'q1', EnquiryNo: 'E', Status: 'quotsreq', updatedAt: daysAgo(1) }],
   }, NOW);
   assert.equal(items.length, 1);
+  assert.equal(items[0].severity, 'info');
+  assert.equal(items[0].href, '/SaleteamDasboard/Pipeline');
+  assert.equal(countActionable(items), 0);
+});
+
+test('the MD still gets the approval queue as a real action', () => {
+  const items = buildNotifications('md', {
+    pendingQuotations: [{ _id: 'q1', EnquiryNo: 'E', Status: 'quotsreq', updatedAt: daysAgo(1) }],
+  }, NOW);
+  assert.equal(items[0].severity, 'action');
+  assert.ok(items[0].href.startsWith('/admin/Quotation'));
+  assert.equal(countActionable(items), 1);
 });
 
 test('a lead filler gets one summary line, not one per draft', () => {
@@ -243,4 +258,18 @@ test('a decided reply outranks a chase in the same list', () => {
     awaitingQuote: [{ EnquiryNo: 'ENQ-9', createdAt: '2026-12-01T00:00:00.000Z' }],
   });
   assert.equal(items[0].kind, 'quotation-reply');
+});
+
+test('an unowned enquiry points each manager at a page their role can open', () => {
+  const data = { unassigned: [{ EnquiryNo: 'ENQ-2', createdAt: daysAgo(1) }] };
+
+  const forAdmin = buildNotifications('md', data, NOW);
+  assert.equal(forAdmin.length, 1);
+  assert.equal(forAdmin[0].href, '/admin/AllLeadEnquiry');
+
+  // The sales head assigns leads too - /assignedto is what their dashboard
+  // calls - so they keep the item, routed to the sales-side screen.
+  const forHead = buildNotifications('sales head', data, NOW);
+  assert.equal(forHead.length, 1);
+  assert.equal(forHead[0].href, '/SaleteamDasboard/Leadenquiryview');
 });

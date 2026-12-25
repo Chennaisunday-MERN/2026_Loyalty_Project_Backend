@@ -545,7 +545,9 @@ router.get('/adminviewallprofile',verifyToken,async(req,res)=>{
  * removed employee stops receiving new enquiries automatically.
  * -------------------------------------------------------------------- */
 
-router.delete('/employee/:Eid', verifyToken, async (req, res) => {
+// Removing an employee is an HR action. The screen is md-only, but the screen
+// is not the gate: without this any signed-in role could delete a colleague.
+router.delete('/employee/:Eid', verifyToken, requireRole(HR), async (req, res) => {
   if (req.user.role !== 'md') {
     return res.status(403).json({ message: 'Permission denied, only the MD can remove an employee' });
   }
@@ -762,7 +764,8 @@ router.post('/leadentry',verifyToken,async(req,res)=>{
     }
 })
 
-router.delete('/leadenquiry/:EnquiryNo', verifyToken, async (req, res) => {
+// Deleting a lead is offered on the admin and sales-head dashboards only.
+router.delete('/leadenquiry/:EnquiryNo', verifyToken, requireRole(COMMERCIAL), async (req, res) => {
     if (!['md', 'sales head'].includes(req.user.role)) {
         return res.status(403).json({
             message: 'Permission denied. Only admin and sales head can delete leads.'

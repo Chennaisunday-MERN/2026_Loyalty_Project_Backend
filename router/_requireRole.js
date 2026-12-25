@@ -23,6 +23,9 @@ const COMMERCIAL = ['md', 'sales head'];
 /** Who may void a purchase order - the buyer raises them, so they may cancel. */
 const PURCHASING = ['md', 'sales head', 'Inventory Manager'];
 
+/** Who may remove a product from the catalogue - the people who own stock. */
+const STOCK = ['md', 'Inventory Manager', 'Stock Filler'];
+
 /** Who may change employee records and the resources issued to them. */
 const HR = ['md'];
 
@@ -38,4 +41,4 @@ function requireRole(allowed) {
   };
 }
 
-module.exports = { requireRole, COMMERCIAL, PURCHASING, HR };
+module.exports = { requireRole, COMMERCIAL, PURCHASING, HR, STOCK };

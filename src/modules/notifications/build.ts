@@ -76,10 +76,19 @@ export function buildNotifications(
 ): NotificationItem[] {
   const items: NotificationItem[] = [];
   const isManager = role === 'md' || role === 'sales head';
+  /* Approving a quotation happens on /admin/Quotation, and the admin area is
+     open to md alone. A sales head was being told a quotation needed approval
+     and then refused at the door - an item they cannot act on, which is the
+     one thing this list is meant never to contain. */
+  const isAdmin = role === 'md';
   // A sales employee's own work. The route stops fetching these for anyone
   // else; this stops them being emitted even if some future caller does.
   const isEmployee = role === 'Sales Employee';
 
+  /* Both managers are told a quotation is waiting, but only the MD can act:
+     approval lives on /admin/Quotation and the admin area is md-only. A sales
+     head used to get it as a red badge linking there, and was refused at the
+     door. They still see it - as information, on a board they can open. */
   if (isManager) {
     for (const q of data.pendingQuotations || []) {
       const age = ageInDays(q.updatedAt || q.createdAt, now);
@@ -87,16 +96,24 @@ export function buildNotifications(
       items.push({
         id: `quotation:${q._id ?? q.ReferenceNumber ?? q.EnquiryNo}`,
         kind: 'quotation-approval',
-        severity: 'action',
+        severity: isAdmin ? 'action' : 'info',
         title: QUOTATION_LABEL[String(q.Status)] || 'Quotation needs a decision',
         detail: [q.ReferenceNumber || q.EnquiryNo, amount, age != null && age > 0 ? `waiting ${age}d` : null]
           .filter(Boolean)
           .join(' · '),
-        href: `/admin/Quotation?EnquiryNo=${encodeURIComponent(q.EnquiryNo || '')}`,
+        href: isAdmin
+          ? `/admin/Quotation?EnquiryNo=${encodeURIComponent(q.EnquiryNo || '')}`
+          : '/SaleteamDasboard/Pipeline',
         at: iso(q.updatedAt || q.createdAt),
       });
     }
 
+  }
+
+  /* Assigning an unowned enquiry is the sales head's job as much as the MD's -
+     /assignedto is what their own dashboard calls - so both are told, but each
+     is sent somewhere their role can actually open. */
+  if (isManager) {
     for (const e of data.unassigned || []) {
       items.push({
         id: `unassigned:${e.EnquiryNo}`,
@@ -104,7 +121,7 @@ export function buildNotifications(
         severity: 'action',
         title: 'Enquiry has no owner',
         detail: String(e.EnquiryNo || ''),
-        href: '/admin/AllLeadEnquiry',
+        href: isAdmin ? '/admin/AllLeadEnquiry' : '/SaleteamDasboard/Leadenquiryview',
         at: iso(e.createdAt),
       });
     }

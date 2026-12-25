@@ -2,6 +2,7 @@ const express = require('express');
 const Product = require('../Model/Inventory');
 const shortid = require('shortid');
 const verifyToken = require('../VerifyToken')
+const { requireRole, STOCK } = require('./_requireRole');
 const router = express.Router();
 
 
@@ -76,7 +77,8 @@ router.post('/add-product', verifyToken ,async (req, res) => {
  });
  
  
- router.delete('/delete/:id', verifyToken, async (req,res) => {
+ // Removing a catalogue product belongs to the people who own stock.
+ router.delete('/delete/:id', verifyToken, requireRole(STOCK), async (req,res) => {
      try {
         if(!['Stock Filler','md'].includes(req.user.role)){
             return res.status(403).json({ message: 'Access denied. You do not have permission to access this page.' });
